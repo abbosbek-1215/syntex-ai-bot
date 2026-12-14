@@ -125,7 +125,7 @@ async def send_draft_to_admin(bot, chat_id: int) -> None:
         await bot.send_message(chat_id=chat_id, text=f"Xatolik: {e}")
         return
 
-    post_text = f"{data['post']}\n\n🔗 Manba: {article['link']}"
+    post_text = data["post"].strip()
     flow_prompt = data["image_prompt"]
 
     keyboard = InlineKeyboardMarkup([
