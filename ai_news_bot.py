@@ -73,17 +73,19 @@ def generate_post_and_flow_prompt(article: dict[str, str]) -> dict[str, str]:
     prompt = f"""
 Sen texnologiya va sun'iy intellekt (AI) bo'yicha kuchli Telegram kanal muharriri hamda AI visual prompt-muhandisisan.
 Quyidagi inglizcha yangilik asosida ikkita narsa tayyorla:
-1) O'zbek tilida jonli, o'qishli Telegram post.
+1) O'zbek tilida chiroyli, ixcham, jonli va o'qishga qulay Telegram post.
 2) Google Flow (Imagen) uchun professional, kinematografik rasm prompti.
 
 POST QOIDALARI:
-- "Suvli" tarjima gaplardan qoch, o'zbek tilida tabiiy yoz.
-- Maxsus nomlarni to'g'ri yoz: "Anthropic", "Stanford", "OpenAI", "ChatGPT", "Claude", "Gemini".
+- "Suvli" tarjima gaplardan qoch; o'quvchi zerikmay o'qiydigan, ravon va zamonaviy o'zbek tilida yoz.
+- Maxsus nomlarni to'g'ri yoz: "Anthropic", "Stanford", "OpenAI", "ChatGPT", "Claude", "Gemini", "Apple".
+- Har bir xatboshi qisqa va aniq bo'lsin (1-2 gapdan oshmasin), o'qish oson bo'lishi uchun bo'sh qatorlar bilan ajrat.
 - Tuzilmasi:
-  1-qator: <b>Qiziqarli va aniq sarlavha</b>
-  Keyin 2-3 ta qisqa xatboshi (yangilikning eng muhim mohiyati).
-  <i>Xulosa:</i> 1-2 qatorda bu yangilikning amaliy ahamiyati.
+  1-qator: ⚡ <b>Qisqa, kuchli va qiziqarli sarlavha</b>
+  Keyin 2-3 ta qisqa xatboshi (yangilikning eng muhim faktlari).
+  💡 <i>Xulosa:</i> 1-2 qatorda bu yangilikning amaliy ta'siri.
   Oxirgi qator: o'quvchini fikr bildirishga undaydigan bitta qisqa savol.
+  Eng pastki qator: mavzuga mos 3-5 ta heshteg (masalan: #AI #SuniyIntellekt #Texnologiyalar #Apple). Heshteglarda probel bo'lmasin.
 - Faqat Telegram HTML teglaridan (<b>, <i>) foydalan.
 
 RASM PROMPT QOIDALARI (Google Flow / Imagen uchun):
@@ -94,7 +96,7 @@ RASM PROMPT QOIDALARI (Google Flow / Imagen uchun):
 
 Javobni FAQAT quyidagi JSON formatida qaytar:
 {{
-  "post": "tayyor post matni",
+  "post": "tayyor post matni (oxirida heshteglar bilan)",
   "image_prompt": "professional english prompt for Google Flow"
 }}
 
@@ -123,7 +125,7 @@ async def send_draft_to_admin(bot, chat_id: int) -> None:
         await bot.send_message(chat_id=chat_id, text=f"Xatolik: {e}")
         return
 
-    post_text = f"{data['post']}\n\nManba: {article['link']}"
+    post_text = f"{data['post']}\n\n🔗 Manba: {article['link']}"
     flow_prompt = data["image_prompt"]
 
     keyboard = InlineKeyboardMarkup([
