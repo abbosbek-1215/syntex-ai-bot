@@ -2,6 +2,7 @@ import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import threading
 import feedparser
 from google import genai
@@ -18,11 +19,13 @@ from telegram.ext import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "@neyrodunyo_news").strip()
+CHANNEL_ID_RAW = os.environ.get("CHANNEL_ID", "-1006032988044").strip()
+CHANNEL_ID: int | str = int(CHANNEL_ID_RAW) if CHANNEL_ID_RAW.lstrip("-").isdigit() else CHANNEL_ID_RAW
 PORT = int(os.environ.get("PORT", "10000"))
 
 CHECK_INTERVAL_SECONDS = 3 * 60 * 60
 SEEN_FILE = "seen_links.json"
+MAX_CAPTION_LENGTH = 1024
 
 RSS_FEEDS = [
     "https://techcrunch.com/category/artificial-intelligence/feed/",
@@ -77,6 +80,31 @@ def fetch_new_article() -> dict[str, str] | None:
     return None
 
 
+def _extract_json_block(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        return cleaned[start : end + 1]
+    return cleaned
+
+
+def _fit_caption(text: str, limit: int = MAX_CAPTION_LENGTH) -> str:
+    if len(text) <= limit:
+        return text
+    # Oxirgi qatorni (odatda heshteglarni) saqlab qolishga harakat qilamiz
+    parts = text.rsplit("\n\n", 1)
+    if len(parts) == 2 and len(parts[1]) < 150:
+        footer = "\n\n" + parts[1]
+        available = limit - len(footer) - 3
+        if available > 100:
+            return parts[0][:available].rstrip() + "..." + footer
+    return text[: limit - 3].rstrip() + "..."
+
+
 def generate_post_and_flow_prompt(article: dict[str, str]) -> dict[str, str]:
     prompt = f"""
 Sen texnologiya va sun'iy intellekt (AI) bo'yicha kuchli Telegram kanal muharriri hamda AI visual prompt-muhandisisan.
@@ -88,9 +116,10 @@ POST QOIDALARI:
 - "Suvli" tarjima gaplardan qoch; o'quvchi zerikmay o'qiydigan, ravon va zamonaviy o'zbek tilida yoz.
 - Maxsus nomlarni to'g'ri yoz: "Anthropic", "Stanford", "OpenAI", "ChatGPT", "Claude", "Gemini", "Apple".
 - Har bir xatboshi qisqa va aniq bo'lsin (1-2 gapdan oshmasin), o'qish oson bo'lishi uchun bo'sh qatorlar bilan ajrat.
+- Umumiy uzunlik ixcham bo'lsin (taxminan 650-850 belgi atrofida, 950 belgidan oshmasin).
 - Tuzilmasi:
   1-qator: ⚡ <b>Qisqa, kuchli va qiziqarli sarlavha</b>
-  Keyin 2-3 ta qisqa xatboshi (yangilikning eng muhim faktlari).
+  Keyin 2 ta qisqa xatboshi (yangilikning eng muhim faktlari).
   💡 <i>Xulosa:</i> 1-2 qatorda bu yangilikning amaliy ta'siri.
   Oxirgi qator: o'quvchini fikr bildirishga undaydigan bitta qisqa savol.
   Eng pastki qator: mavzuga mos 3-5 ta heshteg (masalan: #AI #SuniyIntellekt #Texnologiyalar #Apple). Heshteglarda probel bo'lmasin.
@@ -115,10 +144,13 @@ QISQACHA MATN: {article['summary']}
         model="gemini-3.5-flash-lite",
         contents=prompt,
     )
-    raw = (response.text or "").strip()
-    if raw.startswith("```"):
-        raw = raw.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return json.loads(raw)
+    raw = _extract_json_block(response.text or "")
+    data = json.loads(raw)
+    post_text = _fit_caption(str(data.get("post", "")).strip())
+    image_prompt = str(data.get("image_prompt", "")).strip()
+    if not post_text or not image_prompt:
+        raise ValueError("Model javobida 'post' yoki 'image_prompt' bo'sh qaytdi.")
+    return {"post": post_text, "image_prompt": image_prompt}
 
 
 async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -133,10 +165,9 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
         await bot.send_message(chat_id=chat_id, text=f"Xatolik: {e}")
         return
 
-    post_text = data["post"].strip()
-    flow_prompt = data["image_prompt"].strip()
+    post_text = data["post"]
+    flow_prompt = data["image_prompt"]
 
-    # Jismoniy kutilayotgan qoralamani saqlab qo'yamiz
     context.user_data["pending_draft"] = {
         "post": post_text,
         "photo_id": None,
@@ -194,7 +225,6 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         parse_mode="HTML",
     )
 
-    # Rasm va post matnini birlashtirilgan holda ko'rsatamiz
     await context.bot.send_photo(
         chat_id=ADMIN_ID,
         photo=draft["photo_id"],
@@ -246,13 +276,18 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             context.user_data.pop("pending_draft", None)
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
-                text=f"✅ Post <b>{CHANNEL_ID}</b> kanaliga muvaffaqiyatli joylandi!",
+                text=f"✅ Post <code>{CHANNEL_ID}</code> kanaliga muvaffaqiyatli joylandi!",
                 parse_mode="HTML",
             )
         except Exception as e:
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
-                text=f"❌ Kanalga joylashda xatolik: {e}\n\nBot kanalga Admin qilinganini va Post Messages huquqi borligini tekshiring.",
+                text=(
+                    f"❌ Kanalga joylashda xatolik: {e}\n\n"
+                    f"Bot <code>{CHANNEL_ID}</code> kanaliga Admin qilinganini "
+                    f"va <b>Post Messages</b> huquqi yoqilganini tekshiring."
+                ),
+                parse_mode="HTML",
             )
 
 
