@@ -6,11 +6,19 @@ import threading
 import feedparser
 from google import genai
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.ext import Application, CommandHandler, CallbackQueryHandler, ContextTypes
+from telegram.ext import (
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
+)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@neyrodunyo_news").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
 CHECK_INTERVAL_SECONDS = 3 * 60 * 60
@@ -113,7 +121,7 @@ QISQACHA MATN: {article['summary']}
     return json.loads(raw)
 
 
-async def send_draft_to_admin(bot, chat_id: int) -> None:
+async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
     article = await asyncio.to_thread(fetch_new_article)
     if not article:
         await bot.send_message(chat_id=chat_id, text="Hozircha yangi o'qilmagan xabar topilmadi.")
@@ -126,7 +134,14 @@ async def send_draft_to_admin(bot, chat_id: int) -> None:
         return
 
     post_text = data["post"].strip()
-    flow_prompt = data["image_prompt"]
+    flow_prompt = data["image_prompt"].strip()
+
+    # Jismoniy kutilayotgan qoralamani saqlab qo'yamiz
+    context.user_data["pending_draft"] = {
+        "post": post_text,
+        "photo_id": None,
+        "awaiting_photo": True,
+    }
 
     keyboard = InlineKeyboardMarkup([
         [InlineKeyboardButton("Boshqa yangilik ber", callback_data="next_post")]
@@ -141,33 +156,104 @@ async def send_draft_to_admin(bot, chat_id: int) -> None:
 
     await bot.send_message(
         chat_id=chat_id,
-        text=f"<b>Google Flow rasm prompti</b>:\n\n<code>{flow_prompt}</code>",
+        text=(
+            f"<b>Google Flow rasm prompti</b>:\n\n"
+            f"<code>{flow_prompt}</code>\n\n"
+            f"👉 Endi ushbu promptni olib, Flow'da rasm qilib oling va menga tashang."
+        ),
         parse_mode="HTML",
         reply_markup=keyboard,
     )
 
 
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+        return
+
+    draft = context.user_data.get("pending_draft")
+    if not draft or not draft.get("awaiting_photo"):
+        await update.effective_message.reply_text(
+            "Hozir rasm kutilmayapti. Avval /new bosing yoki yangi post tayyorlang."
+        )
+        return
+
+    photo = update.effective_message.photo[-1]
+    draft["photo_id"] = photo.file_id
+    draft["awaiting_photo"] = False
+
+    preview_keyboard = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("✅ Kanalga joylash", callback_data="publish_post"),
+            InlineKeyboardButton("🔄 Boshqa yangilik ber", callback_data="next_post"),
+        ]
+    ])
+
+    await update.effective_message.reply_text(
+        f"👀 <b>Ko‘rib chiqish (kanalga chiqadigan ko‘rinish):</b>\n\n"
+        f"Manzil: <code>{CHANNEL_ID}</code>",
+        parse_mode="HTML",
+    )
+
+    # Rasm va post matnini birlashtirilgan holda ko'rsatamiz
+    await context.bot.send_photo(
+        chat_id=ADMIN_ID,
+        photo=draft["photo_id"],
+        caption=draft["post"],
+        parse_mode="HTML",
+        reply_markup=preview_keyboard,
+    )
+
+
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_user.id != ADMIN_ID:
+    if not update.effective_user or update.effective_user.id != ADMIN_ID:
         return
     await update.effective_message.reply_text("Yangi xabar va prompt tayyorlanmoqda...")
-    await send_draft_to_admin(context.bot, ADMIN_ID)
+    await send_draft_to_admin(context.bot, ADMIN_ID, context)
 
 
 async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    await send_draft_to_admin(context.bot, ADMIN_ID)
+    await send_draft_to_admin(context.bot, ADMIN_ID, context)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    if query.from_user.id != ADMIN_ID:
+    if not query.from_user or query.from_user.id != ADMIN_ID:
         await query.answer("Ruxsat yo'q", show_alert=True)
         return
 
     await query.answer()
+
     if query.data == "next_post":
         await context.bot.send_message(chat_id=ADMIN_ID, text="Boshqa yangilik tayyorlanmoqda...")
-        await send_draft_to_admin(context.bot, ADMIN_ID)
+        await send_draft_to_admin(context.bot, ADMIN_ID, context)
+
+    elif query.data == "publish_post":
+        draft = context.user_data.get("pending_draft")
+        if not draft or not draft.get("photo_id"):
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text="Joylanadigan rasm yoki post topilmadi. Avval rasm yuboring.",
+            )
+            return
+
+        try:
+            await context.bot.send_photo(
+                chat_id=CHANNEL_ID,
+                photo=draft["photo_id"],
+                caption=draft["post"],
+                parse_mode="HTML",
+            )
+            context.user_data.pop("pending_draft", None)
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"✅ Post <b>{CHANNEL_ID}</b> kanaliga muvaffaqiyatli joylandi!",
+                parse_mode="HTML",
+            )
+        except Exception as e:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"❌ Kanalga joylashda xatolik: {e}\n\nBot kanalga Admin qilinganini va Post Messages huquqi borligini tekshiring.",
+            )
 
 
 def main() -> None:
@@ -179,6 +265,7 @@ def main() -> None:
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_new))
     app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(CallbackQueryHandler(handle_callback))
 
     app.job_queue.run_repeating(auto_check_job, interval=CHECK_INTERVAL_SECONDS, first=10)
