@@ -5,6 +5,7 @@ import json
 import os
 import re
 import threading
+import time
 import uuid
 from zoneinfo import ZoneInfo
 
@@ -38,6 +39,8 @@ RSS_FEEDS = [
     "https://techcrunch.com/category/artificial-intelligence/feed/",
     "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
     "https://venturebeat.com/category/ai/feed/",
+    "https://www.wired.com/feed/tag/ai/latest/rss",
+    "https://www.technologyreview.com/topic/artificial-intelligence/feed",
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
@@ -76,6 +79,14 @@ def load_seen() -> set[str]:
 def save_seen(seen: set[str]) -> None:
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(list(seen)[-500:], f, ensure_ascii=False, indent=2)
+
+
+def mark_link_seen(link: str) -> None:
+    if not link:
+        return
+    seen = load_seen()
+    seen.add(link)
+    save_seen(seen)
 
 
 def load_scheduled_disk() -> dict[str, dict]:
@@ -127,14 +138,12 @@ def fetch_new_article() -> dict[str, str] | None:
     seen = load_seen()
     for url in RSS_FEEDS:
         feed = feedparser.parse(url)
-        for entry in feed.entries[:10]:
+        for entry in feed.entries[:15]:
             link = entry.get("link", "").strip()
             if not link or link in seen:
                 continue
             title = entry.get("title", "").strip()
             summary = entry.get("summary", "").strip()
-            seen.add(link)
-            save_seen(seen)
             return {"title": title, "summary": summary, "link": link}
     return None
 
@@ -358,17 +367,28 @@ Javobni FAQAT quyidagi JSON formatida qaytar:
 YANGILIK SARLAVHASI: {article['title']}
 QISQACHA MATN: {article['summary']}
 """
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
-    raw = _extract_json_block(response.text or "")
-    data = json.loads(raw)
-    post_text = _fit_caption(str(data.get("post", "")).strip())
-    image_prompt = str(data.get("image_prompt", "")).strip()
-    if not post_text or not image_prompt:
-        raise ValueError("Model javobida 'post' yoki 'image_prompt' bo'sh qaytdi.")
-    return {"post": post_text, "image_prompt": image_prompt}
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            raw = _extract_json_block(response.text or "")
+            data = json.loads(raw)
+            post_text = _fit_caption(str(data.get("post", "")).strip())
+            image_prompt = str(data.get("image_prompt", "")).strip()
+            if not post_text or not image_prompt:
+                raise ValueError("Model javobida 'post' yoki 'image_prompt' bo'sh qaytdi.")
+            return {"post": post_text, "image_prompt": image_prompt}
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+    raise last_err or RuntimeError("Noma'lum xatolik")
 
 
 async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -380,8 +400,14 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
     try:
         data = await asyncio.to_thread(generate_post_and_flow_prompt, article)
     except Exception as e:
-        await bot.send_message(chat_id=chat_id, text=f"Xatolik: {e}")
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"⚠️ Gemini vaqtincha band yoki xatolik berdi, xabar saqlab qolindi. Qayta `/new` bosing.\n\nTafsilot: {e}",
+        )
         return
+
+    # Faqat muvaffaqiyatli yaratilgandan keyin ko'rilgan deb belgilaymiz
+    await asyncio.to_thread(mark_link_seen, article["link"])
 
     post_text = data["post"]
     flow_prompt = data["image_prompt"]
