@@ -21,7 +21,8 @@ from telegram.ext import (
 )
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-ADMIN_ID = int(os.environ.get("ADMIN_ID", "0"))
+ADMIN_ID_RAW = os.environ.get("ADMIN_ID", "0").strip()
+ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.lstrip("-").isdigit() else 0
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 CHANNEL_ID_RAW = os.environ.get("CHANNEL_ID", "-1006032988044").strip()
 CHANNEL_ID: int | str = int(CHANNEL_ID_RAW) if CHANNEL_ID_RAW.lstrip("-").isdigit() else CHANNEL_ID_RAW
@@ -39,6 +40,13 @@ RSS_FEEDS = [
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+
+
+def _is_admin(update: Update | None) -> bool:
+    if not ADMIN_ID or ADMIN_ID <= 0 or not update:
+        return False
+    user = update.effective_user
+    return bool(user and user.id == ADMIN_ID)
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -158,6 +166,8 @@ async def publish_payload_to_channel(bot, photo_id: str, post_text: str) -> tupl
 
 
 async def scheduled_post_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not ADMIN_ID or ADMIN_ID <= 0:
+        return
     job_id = context.job.data if context.job else None
     if not job_id:
         return
@@ -308,14 +318,11 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
 
 
 async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+    if not _is_admin(update):
         return
 
     draft = context.user_data.get("pending_draft")
     if not draft or not draft.get("awaiting_photo"):
-        await update.effective_message.reply_text(
-            "Hozir rasm kutilmayapti. Avval /new bosing yoki yangi post tayyorlang."
-        )
         return
 
     photo = update.effective_message.photo[-1]
@@ -339,7 +346,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+    if not _is_admin(update):
         return
     if not update.effective_message or not update.effective_message.text:
         return
@@ -369,18 +376,17 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+    if not _is_admin(update):
         return
     await update.effective_message.reply_text("Yangi xabar va prompt tayyorlanmoqda...")
     await send_draft_to_admin(context.bot, ADMIN_ID, context)
 
 
 async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if not update.effective_user or update.effective_user.id != ADMIN_ID:
+    if not _is_admin(update):
         return
 
     store = _get_scheduled_store(context)
-    # Faqat hali bajarilmagan joblarni tartiblab olamiz
     items = sorted(store.values(), key=lambda x: x["run_at"])
 
     if not items:
@@ -404,13 +410,14 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not ADMIN_ID or ADMIN_ID <= 0:
+        return
     await send_draft_to_admin(context.bot, ADMIN_ID, context)
 
 
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    if not query.from_user or query.from_user.id != ADMIN_ID:
-        await query.answer("Ruxsat yo'q", show_alert=True)
+    if not query or not _is_admin(update):
         return
 
     await query.answer()
@@ -509,8 +516,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 
 def main() -> None:
-    if not BOT_TOKEN or not ADMIN_ID or not GEMINI_API_KEY:
-        raise ValueError("BOT_TOKEN, ADMIN_ID va GEMINI_API_KEY muhit ozgaruvchilarini kiriting!")
+    if not BOT_TOKEN or ADMIN_ID <= 0 or not GEMINI_API_KEY:
+        raise ValueError("BOT_TOKEN, to'g'ri ADMIN_ID va GEMINI_API_KEY muhit ozgaruvchilarini kiriting!")
 
     start_health_server()
 
