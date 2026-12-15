@@ -31,6 +31,7 @@ PORT = int(os.environ.get("PORT", "10000"))
 TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
 CHECK_INTERVAL_SECONDS = 3 * 60 * 60
 SEEN_FILE = "seen_links.json"
+SCHEDULE_FILE = "scheduled_posts.json"
 MAX_CAPTION_LENGTH = 1024
 
 RSS_FEEDS = [
@@ -75,6 +76,51 @@ def load_seen() -> set[str]:
 def save_seen(seen: set[str]) -> None:
     with open(SEEN_FILE, "w", encoding="utf-8") as f:
         json.dump(list(seen)[-500:], f, ensure_ascii=False, indent=2)
+
+
+def load_scheduled_disk() -> dict[str, dict]:
+    if not os.path.exists(SCHEDULE_FILE):
+        return {}
+    try:
+        with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return {}
+        restored: dict[str, dict] = {}
+        for job_id, item in raw.items():
+            run_at_iso = item.get("run_at")
+            if not run_at_iso:
+                continue
+            dt = datetime.fromisoformat(run_at_iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=TASHKENT_TZ)
+            else:
+                dt = dt.astimezone(TASHKENT_TZ)
+            restored[job_id] = {
+                "id": item.get("id", job_id),
+                "title": item.get("title", "Post"),
+                "post": item.get("post", ""),
+                "photo_id": item.get("photo_id", ""),
+                "run_at": dt,
+            }
+        return restored
+    except Exception:
+        return {}
+
+
+def save_scheduled_disk(store: dict[str, dict]) -> None:
+    serializable = {}
+    for job_id, item in store.items():
+        run_at = item.get("run_at")
+        serializable[job_id] = {
+            "id": item.get("id", job_id),
+            "title": item.get("title", "Post"),
+            "post": item.get("post", ""),
+            "photo_id": item.get("photo_id", ""),
+            "run_at": run_at.isoformat() if isinstance(run_at, datetime) else str(run_at),
+        }
+    with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
+        json.dump(serializable, f, ensure_ascii=False, indent=2)
 
 
 def fetch_new_article() -> dict[str, str] | None:
@@ -124,7 +170,9 @@ def _extract_title_preview(post_text: str) -> str:
 
 
 def _get_scheduled_store(context: ContextTypes.DEFAULT_TYPE) -> dict[str, dict]:
-    return context.application.bot_data.setdefault("scheduled_posts", {})
+    if "scheduled_posts" not in context.application.bot_data:
+        context.application.bot_data["scheduled_posts"] = load_scheduled_disk()
+    return context.application.bot_data["scheduled_posts"]
 
 
 def _build_preview_keyboard() -> InlineKeyboardMarkup:
@@ -177,6 +225,8 @@ async def scheduled_post_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not item:
         return
 
+    save_scheduled_disk(store)
+
     ok, err = await publish_payload_to_channel(context.bot, item["photo_id"], item["post"])
     if ok:
         await context.bot.send_message(
@@ -214,6 +264,7 @@ def schedule_draft_at(
         "photo_id": draft["photo_id"],
         "run_at": run_at_tashkent,
     }
+    save_scheduled_disk(store)
 
     context.application.job_queue.run_once(
         scheduled_post_job,
@@ -222,6 +273,54 @@ def schedule_draft_at(
         name=f"sched_{job_id}",
     )
     return job_id
+
+
+async def restore_scheduled_jobs(app: Application) -> None:
+    store = load_scheduled_disk()
+    app.bot_data["scheduled_posts"] = store
+    if not store or not app.job_queue:
+        return
+
+    now = datetime.now(TASHKENT_TZ)
+    changed = False
+
+    for job_id, item in list(store.items()):
+        run_at = item.get("run_at")
+        if not isinstance(run_at, datetime):
+            store.pop(job_id, None)
+            changed = True
+            continue
+
+        if run_at <= now:
+            store.pop(job_id, None)
+            changed = True
+            ok, err = await publish_payload_to_channel(app.bot, item["photo_id"], item["post"])
+            if ADMIN_ID > 0:
+                if ok:
+                    await app.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=(
+                            f"♻️ Qayta yuklanish vaqtida o‘tgan navbatdagi post kanalga joylandi:\n"
+                            f"📌 <b>{item['title']}</b>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                else:
+                    await app.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=f"❌ Tiklangan postni yuborishda xatolik: {err}",
+                        parse_mode="HTML",
+                    )
+        else:
+            app.job_queue.run_once(
+                scheduled_post_job,
+                when=run_at,
+                data=job_id,
+                name=f"sched_{job_id}",
+            )
+
+    if changed:
+        save_scheduled_disk(store)
 
 
 def generate_post_and_flow_prompt(article: dict[str, str]) -> dict[str, str]:
@@ -502,6 +601,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         job_id = data.replace("cancel_sched_", "", 1)
         store = _get_scheduled_store(context)
         removed = store.pop(job_id, None)
+        save_scheduled_disk(store)
         for job in context.application.job_queue.get_jobs_by_name(f"sched_{job_id}"):
             job.schedule_removal()
 
@@ -521,7 +621,7 @@ def main() -> None:
 
     start_health_server()
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = Application.builder().token(BOT_TOKEN).post_init(restore_scheduled_jobs).build()
     app.add_handler(CommandHandler("start", cmd_new))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("queue", cmd_queue))
