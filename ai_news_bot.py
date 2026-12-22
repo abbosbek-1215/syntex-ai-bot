@@ -33,9 +33,11 @@ TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
 CHECK_INTERVAL_SECONDS = 3 * 60 * 60
 SEEN_FILE = "seen_links.json"
 SCHEDULE_FILE = "scheduled_posts.json"
+FEEDS_FILE = "rss_feeds.json"
+STATS_FILE = "bot_stats.json"
 MAX_CAPTION_LENGTH = 1024
 
-RSS_FEEDS = [
+DEFAULT_RSS_FEEDS = [
     "https://techcrunch.com/category/artificial-intelligence/feed/",
     "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
     "https://venturebeat.com/category/ai/feed/",
@@ -44,6 +46,7 @@ RSS_FEEDS = [
 ]
 
 client = genai.Client(api_key=GEMINI_API_KEY)
+FILE_LOCK = threading.Lock()
 
 
 def _is_admin(update: Update | None) -> bool:
@@ -69,16 +72,73 @@ def start_health_server() -> None:
     threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
+def load_feeds() -> list[str]:
+    with FILE_LOCK:
+        if os.path.exists(FEEDS_FILE):
+            try:
+                with open(FEEDS_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, list) and data:
+                    return [str(u).strip() for u in data if str(u).strip()]
+            except Exception:
+                pass
+        return list(DEFAULT_RSS_FEEDS)
+
+
+def save_feeds(feeds: list[str]) -> None:
+    with FILE_LOCK:
+        with open(FEEDS_FILE, "w", encoding="utf-8") as f:
+            json.dump(feeds, f, ensure_ascii=False, indent=2)
+
+
+def load_stats() -> dict:
+    today = datetime.now(TASHKENT_TZ).strftime("%Y-%m-%d")
+    default = {"paused": False, "date": today, "published_today": 0, "published_total": 0}
+    with FILE_LOCK:
+        if not os.path.exists(STATS_FILE):
+            return default
+        try:
+            with open(STATS_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return default
+            merged = {**default, **data}
+            if merged["date"] != today:
+                merged["date"] = today
+                merged["published_today"] = 0
+            return merged
+        except Exception:
+            return default
+
+
+def save_stats(stats: dict) -> None:
+    with FILE_LOCK:
+        with open(STATS_FILE, "w", encoding="utf-8") as f:
+            json.dump(stats, f, ensure_ascii=False, indent=2)
+
+
+def record_published_stat() -> None:
+    stats = load_stats()
+    stats["published_today"] = int(stats.get("published_today", 0)) + 1
+    stats["published_total"] = int(stats.get("published_total", 0)) + 1
+    save_stats(stats)
+
+
 def load_seen() -> set[str]:
-    if os.path.exists(SEEN_FILE):
-        with open(SEEN_FILE, "r", encoding="utf-8") as f:
-            return set(json.load(f))
-    return set()
+    with FILE_LOCK:
+        if os.path.exists(SEEN_FILE):
+            try:
+                with open(SEEN_FILE, "r", encoding="utf-8") as f:
+                    return set(json.load(f))
+            except Exception:
+                return set()
+        return set()
 
 
 def save_seen(seen: set[str]) -> None:
-    with open(SEEN_FILE, "w", encoding="utf-8") as f:
-        json.dump(list(seen)[-500:], f, ensure_ascii=False, indent=2)
+    with FILE_LOCK:
+        with open(SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(list(seen)[-500:], f, ensure_ascii=False, indent=2)
 
 
 def mark_link_seen(link: str) -> None:
@@ -90,33 +150,34 @@ def mark_link_seen(link: str) -> None:
 
 
 def load_scheduled_disk() -> dict[str, dict]:
-    if not os.path.exists(SCHEDULE_FILE):
-        return {}
-    try:
-        with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        if not isinstance(raw, dict):
+    with FILE_LOCK:
+        if not os.path.exists(SCHEDULE_FILE):
             return {}
-        restored: dict[str, dict] = {}
-        for job_id, item in raw.items():
-            run_at_iso = item.get("run_at")
-            if not run_at_iso:
-                continue
-            dt = datetime.fromisoformat(run_at_iso)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=TASHKENT_TZ)
-            else:
-                dt = dt.astimezone(TASHKENT_TZ)
-            restored[job_id] = {
-                "id": item.get("id", job_id),
-                "title": item.get("title", "Post"),
-                "post": item.get("post", ""),
-                "photo_id": item.get("photo_id", ""),
-                "run_at": dt,
-            }
-        return restored
-    except Exception:
-        return {}
+        try:
+            with open(SCHEDULE_FILE, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return {}
+            restored: dict[str, dict] = {}
+            for job_id, item in raw.items():
+                run_at_iso = item.get("run_at")
+                if not run_at_iso:
+                    continue
+                dt = datetime.fromisoformat(run_at_iso)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=TASHKENT_TZ)
+                else:
+                    dt = dt.astimezone(TASHKENT_TZ)
+                restored[job_id] = {
+                    "id": item.get("id", job_id),
+                    "title": item.get("title", "Post"),
+                    "post": item.get("post", ""),
+                    "photo_id": item.get("photo_id", ""),
+                    "run_at": dt,
+                }
+            return restored
+        except Exception:
+            return {}
 
 
 def save_scheduled_disk(store: dict[str, dict]) -> None:
@@ -130,21 +191,25 @@ def save_scheduled_disk(store: dict[str, dict]) -> None:
             "photo_id": item.get("photo_id", ""),
             "run_at": run_at.isoformat() if isinstance(run_at, datetime) else str(run_at),
         }
-    with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
-        json.dump(serializable, f, ensure_ascii=False, indent=2)
+    with FILE_LOCK:
+        with open(SCHEDULE_FILE, "w", encoding="utf-8") as f:
+            json.dump(serializable, f, ensure_ascii=False, indent=2)
 
 
 def fetch_new_article() -> dict[str, str] | None:
     seen = load_seen()
-    for url in RSS_FEEDS:
-        feed = feedparser.parse(url)
-        for entry in feed.entries[:15]:
-            link = entry.get("link", "").strip()
-            if not link or link in seen:
-                continue
-            title = entry.get("title", "").strip()
-            summary = entry.get("summary", "").strip()
-            return {"title": title, "summary": summary, "link": link}
+    for url in load_feeds():
+        try:
+            feed = feedparser.parse(url)
+            for entry in feed.entries[:15]:
+                link = entry.get("link", "").strip()
+                if not link or link in seen:
+                    continue
+                title = entry.get("title", "").strip()
+                summary = entry.get("summary", "").strip()
+                return {"title": title, "summary": summary, "link": link}
+        except Exception:
+            continue
     return None
 
 
@@ -184,9 +249,10 @@ def _get_scheduled_store(context: ContextTypes.DEFAULT_TYPE) -> dict[str, dict]:
     return context.application.bot_data["scheduled_posts"]
 
 
-def _build_preview_keyboard() -> InlineKeyboardMarkup:
+def _build_preview_keyboard(allow_no_photo: bool = False) -> InlineKeyboardMarkup:
+    pub_label = "✅ Hoziroq joylash" if allow_no_photo else "✅ Hoziroq joylash"
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("✅ Hoziroq joylash", callback_data="publish_post")],
+        [InlineKeyboardButton(pub_label, callback_data="publish_post")],
         [
             InlineKeyboardButton("⏰ 1 soatdan keyin", callback_data="sched_1h"),
             InlineKeyboardButton("⏰ 3 soatdan keyin", callback_data="sched_3h"),
@@ -209,14 +275,23 @@ def _parse_hhmm_to_tashkent(time_str: str) -> datetime | None:
     return target
 
 
-async def publish_payload_to_channel(bot, photo_id: str, post_text: str) -> tuple[bool, str]:
+async def publish_payload_to_channel(bot, photo_id: str | None, post_text: str) -> tuple[bool, str]:
     try:
-        await bot.send_photo(
-            chat_id=CHANNEL_ID,
-            photo=photo_id,
-            caption=post_text,
-            parse_mode="HTML",
-        )
+        if photo_id:
+            await bot.send_photo(
+                chat_id=CHANNEL_ID,
+                photo=photo_id,
+                caption=_fit_caption(post_text),
+                parse_mode="HTML",
+            )
+        else:
+            await bot.send_message(
+                chat_id=CHANNEL_ID,
+                text=post_text,
+                parse_mode="HTML",
+                disable_web_page_preview=False,
+            )
+        record_published_stat()
         return True, ""
     except Exception as e:
         return False, str(e)
@@ -236,7 +311,7 @@ async def scheduled_post_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
     save_scheduled_disk(store)
 
-    ok, err = await publish_payload_to_channel(context.bot, item["photo_id"], item["post"])
+    ok, err = await publish_payload_to_channel(context.bot, item.get("photo_id") or None, item["post"])
     if ok:
         await context.bot.send_message(
             chat_id=ADMIN_ID,
@@ -270,7 +345,7 @@ def schedule_draft_at(
         "id": job_id,
         "title": title,
         "post": draft["post"],
-        "photo_id": draft["photo_id"],
+        "photo_id": draft.get("photo_id") or "",
         "run_at": run_at_tashkent,
     }
     save_scheduled_disk(store)
@@ -303,7 +378,7 @@ async def restore_scheduled_jobs(app: Application) -> None:
         if run_at <= now:
             store.pop(job_id, None)
             changed = True
-            ok, err = await publish_payload_to_channel(app.bot, item["photo_id"], item["post"])
+            ok, err = await publish_payload_to_channel(app.bot, item.get("photo_id") or None, item["post"])
             if ADMIN_ID > 0:
                 if ok:
                     await app.bot.send_message(
@@ -335,7 +410,7 @@ async def restore_scheduled_jobs(app: Application) -> None:
 def generate_post_and_flow_prompt(article: dict[str, str]) -> dict[str, str]:
     prompt = f"""
 Sen texnologiya va sun'iy intellekt (AI) bo'yicha kuchli Telegram kanal muharriri hamda AI visual prompt-muhandisisan.
-Quyidagi inglizcha yangilik asosida ikkita narsa tayyorla:
+Quyidagi ma'lumot asosida ikkita narsa tayyorla:
 1) O'zbek tilida chiroyli, ixcham, jonli va o'qishga qulay Telegram post.
 2) Google Flow (Imagen) uchun professional, kinematografik rasm prompti.
 
@@ -354,8 +429,8 @@ POST QOIDALARI:
 
 RASM PROMPT QOIDALARI (Google Flow / Imagen uchun):
 - Ingliz tilida yoz.
-- Mavzuga aniq bog'liq vizual sahna tasvirla (masalan: futuristik laboratoriya, kod yozayotgan odam, neyrotarmoq vizualizatsiyasi va h.k. - mavzuga qarab).
-- Yorug'lik, kamera burchagi, uslub va sifatni aniq ko'rsat (masalan: editorial tech photography, cinematic lighting, depth of field, 8k, ultra-detailed, minimalist aesthetic).
+- Mavzuga aniq bog'liq vizual sahna tasvirla.
+- Yorug'lik, kamera burchagi, uslub va sifatni aniq ko'rsat.
 - Rasmda hech qanday yozuv yoki matn bo'lmasin ("no text, no watermark, no letters").
 
 Javobni FAQAT quyidagi JSON formatida qaytar:
@@ -391,8 +466,8 @@ QISQACHA MATN: {article['summary']}
     raise last_err or RuntimeError("Noma'lum xatolik")
 
 
-async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE) -> None:
-    article = await asyncio.to_thread(fetch_new_article)
+async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE, custom_article: dict[str, str] | None = None) -> None:
+    article = custom_article or await asyncio.to_thread(fetch_new_article)
     if not article:
         await bot.send_message(chat_id=chat_id, text="Hozircha yangi o'qilmagan xabar topilmadi.")
         return
@@ -402,12 +477,13 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
     except Exception as e:
         await bot.send_message(
             chat_id=chat_id,
-            text=f"⚠️ Gemini vaqtincha band yoki xatolik berdi, xabar saqlab qolindi. Qayta `/new` bosing.\n\nTafsilot: {e}",
+            text=f"⚠️ Gemini vaqtincha band yoki xatolik berdi, xabar saqlab qolindi. Qayta <code>/new</code> bosing.\n\nTafsilot: {e}",
+            parse_mode="HTML",
         )
         return
 
-    # Faqat muvaffaqiyatli yaratilgandan keyin ko'rilgan deb belgilaymiz
-    await asyncio.to_thread(mark_link_seen, article["link"])
+    if not custom_article:
+        await asyncio.to_thread(mark_link_seen, article["link"])
 
     post_text = data["post"]
     flow_prompt = data["image_prompt"]
@@ -417,6 +493,7 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
         "photo_id": None,
         "awaiting_photo": True,
         "awaiting_time": False,
+        "allow_no_photo": False,
     }
 
     keyboard = InlineKeyboardMarkup([
@@ -446,11 +523,36 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not _is_admin(update):
         return
 
+    photo = update.effective_message.photo[-1]
     draft = context.user_data.get("pending_draft")
+
+    # 1. /post orqali tayyor rasm+matn yuborilayotgan holat
+    if context.user_data.get("awaiting_direct_post"):
+        caption = (update.effective_message.caption or "").strip()
+        if not caption:
+            await update.effective_message.reply_text("⚠️ Rasm bilan birga post matnini (caption) ham yozing.")
+            return
+        context.user_data.pop("awaiting_direct_post", None)
+        context.user_data["pending_draft"] = {
+            "post": _fit_caption(caption),
+            "photo_id": photo.file_id,
+            "awaiting_photo": False,
+            "awaiting_time": False,
+            "allow_no_photo": True,
+        }
+        await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=photo.file_id,
+            caption=_fit_caption(caption),
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
+        return
+
+    # 2. /new yoki /custom dan keyin Flow rasmi yuborilayotgan holat
     if not draft or not draft.get("awaiting_photo"):
         return
 
-    photo = update.effective_message.photo[-1]
     draft["photo_id"] = photo.file_id
     draft["awaiting_photo"] = False
     draft["awaiting_time"] = False
@@ -466,7 +568,7 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         photo=draft["photo_id"],
         caption=draft["post"],
         parse_mode="HTML",
-        reply_markup=_build_preview_keyboard(),
+        reply_markup=_build_preview_keyboard(allow_no_photo=True),
     )
 
 
@@ -476,12 +578,45 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not update.effective_message or not update.effective_message.text:
         return
 
-    draft = context.user_data.get("pending_draft")
-    if not draft or not draft.get("awaiting_time") or not draft.get("photo_id"):
+    text = update.effective_message.text.strip()
+
+    # 1. /post (Gemini'siz tayyor matn)
+    if context.user_data.get("awaiting_direct_post"):
+        context.user_data.pop("awaiting_direct_post", None)
+        context.user_data["pending_draft"] = {
+            "post": text,
+            "photo_id": None,
+            "awaiting_photo": False,
+            "awaiting_time": False,
+            "allow_no_photo": True,
+        }
+        await update.effective_message.reply_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
         return
 
-    raw_time = update.effective_message.text.strip()
-    target_dt = _parse_hhmm_to_tashkent(raw_time)
+    # 2. /custom (maxsus mavzu/havola -> Gemini)
+    if context.user_data.get("awaiting_custom_topic"):
+        context.user_data.pop("awaiting_custom_topic", None)
+        await update.effective_message.reply_text("🤖 Maxsus mavzu bo‘yicha post va Flow prompt tayyorlanmoqda...")
+        await send_draft_to_admin(
+            context.bot,
+            ADMIN_ID,
+            context,
+            custom_article={"title": "Maxsus mavzu", "summary": text, "link": ""},
+        )
+        return
+
+    # 3. Aniq vaqt (HH:MM)
+    draft = context.user_data.get("pending_draft")
+    if not draft or not draft.get("awaiting_time"):
+        return
+    if not draft.get("photo_id") and not draft.get("allow_no_photo"):
+        return
+
+    target_dt = _parse_hhmm_to_tashkent(text)
     if not target_dt:
         await update.effective_message.reply_text(
             "⚠️ Noto‘g‘ri format. Vaqtni <code>HH:MM</code> ko‘rinishida kiriting (masalan: <code>18:30</code> yoki <code>09:15</code>).",
@@ -498,6 +633,132 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         f"📋 Navbatni ko‘rish uchun: <code>/queue</code>",
         parse_mode="HTML",
     )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    await update.effective_message.reply_text(
+        "🤖 <b>Neyro Dunyo Bot — Buyruqlar:</b>\n\n"
+        "/new — RSS dan yangi AI xabar va Flow prompt olish\n"
+        "/queue — Rejalashtirilgan postlar navbati\n"
+        "/post — Tayyor matn/rasmni Gemini’siz joylash yoki navbatga qo‘shish\n"
+        "/custom — O‘z mavzu/havolangizdan post va Flow prompt yasash\n"
+        "/feeds — RSS manbalarini ko‘rish, qo‘shish (<code>/feeds add URL</code>) va o‘chirish (<code>/feeds del #</code>)\n"
+        "/stats — Statistika va holat\n"
+        "/pause — Avto-tekshiruvni to‘xtatish\n"
+        "/resume — Avto-tekshiruvni qayta yoqish\n"
+        "/cancel — Joriy kiritishni bekor qilish\n"
+        "/help — Yordam",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    context.user_data.pop("awaiting_direct_post", None)
+    context.user_data.pop("awaiting_custom_topic", None)
+    draft = context.user_data.get("pending_draft")
+    if draft:
+        draft["awaiting_time"] = False
+    await update.effective_message.reply_text("❌ Joriy amal bekor qilindi.")
+
+
+async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    context.user_data.pop("awaiting_custom_topic", None)
+    context.user_data["awaiting_direct_post"] = True
+    await update.effective_message.reply_text(
+        "📤 Tayyor postni yuboring (matn yoki rasm+izoh). Gemini ishlatilmaydi.\n"
+        "Bekor qilish: <code>/cancel</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_custom(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    context.user_data.pop("awaiting_direct_post", None)
+    context.user_data["awaiting_custom_topic"] = True
+    await update.effective_message.reply_text(
+        "✍️ Mavzu, qisqa matn yoki havola yuboring — Gemini post va Flow prompt tayyorlaydi.\n"
+        "Bekor qilish: <code>/cancel</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_feeds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    args = context.args or []
+    feeds = load_feeds()
+
+    if len(args) >= 2 and args[0].lower() == "add":
+        url = args[1].strip()
+        if url in feeds:
+            await update.effective_message.reply_text("⚠️ Bu RSS manba allaqachon ro‘yxatda bor.")
+            return
+        feeds.append(url)
+        save_feeds(feeds)
+        await update.effective_message.reply_text(f"✅ Qo‘shildi: <code>{url}</code>", parse_mode="HTML")
+        return
+
+    if len(args) >= 2 and args[0].lower() == "del":
+        try:
+            idx = int(args[1]) - 1
+            removed = feeds.pop(idx)
+            save_feeds(feeds)
+            await update.effective_message.reply_text(f"🗑 O‘chirildi: <code>{removed}</code>", parse_mode="HTML")
+        except (ValueError, IndexError):
+            await update.effective_message.reply_text("⚠️ Masalan: <code>/feeds del 2</code>", parse_mode="HTML")
+        return
+
+    lines = ["📡 <b>RSS manbalari:</b>\n"]
+    for i, url in enumerate(feeds, start=1):
+        lines.append(f"{i}. <code>{url}</code>")
+    lines.append("\nQo‘shish: <code>/feeds add https://...</code>\nO‘chirish: <code>/feeds del 1</code>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    stats = load_stats()
+    store = _get_scheduled_store(context)
+    seen_count = len(load_seen())
+    feeds_count = len(load_feeds())
+    status = "⏸ To‘xtatilgan" if stats.get("paused") else "▶️ Faol"
+
+    await update.effective_message.reply_text(
+        "📊 <b>Neyro Dunyo Bot statistikasi:</b>\n\n"
+        f"• Holat: <b>{status}</b>\n"
+        f"• Bugun chiqqan: <b>{stats.get('published_today', 0)}</b>\n"
+        f"• Jami chiqqan: <b>{stats.get('published_total', 0)}</b>\n"
+        f"• Navbatda: <b>{len(store)}</b>\n"
+        f"• Ko‘rilgan havolalar: <b>{seen_count}</b>\n"
+        f"• RSS manbalar: <b>{feeds_count}</b>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    stats = load_stats()
+    stats["paused"] = True
+    save_stats(stats)
+    await update.effective_message.reply_text("⏸ Avtomatik RSS tekshiruvi to‘xtatildi. Yoqish: <code>/resume</code>", parse_mode="HTML")
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    stats = load_stats()
+    stats["paused"] = False
+    save_stats(stats)
+    await update.effective_message.reply_text("▶️ Avtomatik RSS tekshiruvi qayta yoqildi.")
 
 
 async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -537,6 +798,8 @@ async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not ADMIN_ID or ADMIN_ID <= 0:
         return
+    if load_stats().get("paused"):
+        return
     await send_draft_to_admin(context.bot, ADMIN_ID, context)
 
 
@@ -554,14 +817,14 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif data == "publish_post":
         draft = context.user_data.get("pending_draft")
-        if not draft or not draft.get("photo_id"):
+        if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
                 text="Joylanadigan rasm yoki post topilmadi. Avval rasm yuboring.",
             )
             return
 
-        ok, err = await publish_payload_to_channel(context.bot, draft["photo_id"], draft["post"])
+        ok, err = await publish_payload_to_channel(context.bot, draft.get("photo_id") or None, draft["post"])
         if ok:
             context.user_data.pop("pending_draft", None)
             await context.bot.send_message(
@@ -582,7 +845,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif data in ("sched_1h", "sched_3h"):
         draft = context.user_data.get("pending_draft")
-        if not draft or not draft.get("photo_id"):
+        if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
                 text="Avval tayyor post uchun rasm yuboring.",
@@ -606,7 +869,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
     elif data == "sched_custom":
         draft = context.user_data.get("pending_draft")
-        if not draft or not draft.get("photo_id"):
+        if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
             await context.bot.send_message(
                 chat_id=ADMIN_ID,
                 text="Avval tayyor post uchun rasm yuboring.",
@@ -648,9 +911,17 @@ def main() -> None:
     start_health_server()
 
     app = Application.builder().token(BOT_TOKEN).post_init(restore_scheduled_jobs).build()
-    app.add_handler(CommandHandler("start", cmd_new))
+    app.add_handler(CommandHandler("start", cmd_help))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("new", cmd_new))
     app.add_handler(CommandHandler("queue", cmd_queue))
+    app.add_handler(CommandHandler("post", cmd_post))
+    app.add_handler(CommandHandler("custom", cmd_custom))
+    app.add_handler(CommandHandler("feeds", cmd_feeds))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
     app.add_handler(CallbackQueryHandler(handle_callback))
