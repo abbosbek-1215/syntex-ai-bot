@@ -1,6 +1,7 @@
 import asyncio
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import os
 import re
@@ -11,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import feedparser
 from google import genai
+from PIL import Image, ImageDraw, ImageFont
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
     Application,
@@ -27,6 +29,7 @@ ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW.lstrip("-").isdigit() else 0
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 CHANNEL_ID_RAW = os.environ.get("CHANNEL_ID", "-1006032988044").strip()
 CHANNEL_ID: int | str = int(CHANNEL_ID_RAW) if CHANNEL_ID_RAW.lstrip("-").isdigit() else CHANNEL_ID_RAW
+WATERMARK_TEXT = os.environ.get("WATERMARK_TEXT", "@neyrodunyo_news").strip()
 PORT = int(os.environ.get("PORT", "10000"))
 
 TASHKENT_TZ = ZoneInfo("Asia/Tashkent")
@@ -39,11 +42,24 @@ MAX_CAPTION_LENGTH = 1024
 
 DEFAULT_RSS_FEEDS = [
     "https://techcrunch.com/category/artificial-intelligence/feed/",
-    "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml",
-    "https://venturebeat.com/category/ai/feed/",
-    "https://www.wired.com/feed/tag/ai/latest/rss",
     "https://www.technologyreview.com/topic/artificial-intelligence/feed",
+    "https://huggingface.co/blog/feed.xml",
+    "https://arstechnica.com/ai/feed/",
+    "https://github.blog/ai-and-ml/feed/",
 ]
+
+AI_KEYWORDS = (
+    "ai", "llm", "model", "models", "gpt", "chatgpt", "claude", "gemini",
+    "openai", "anthropic", "deepseek", "qwen", "llama", "mistral", "diffusion",
+    "imagen", "sora", "veo", "multimodal", "reasoning", "agent", "agents",
+    "fine-tune", "lora", "benchmark", "inference", "open-source", "weights",
+    "neural", "transformer", "copilot", "cursor", "nvidia", "hugging face",
+)
+
+BLOCK_KEYWORDS = (
+    "antitrust", "lawsuit", "court", "senate", "congress", "tariff", "tax",
+    "earnings", "stock", "ipo", "layoffs", "cybersecurity", "ransomware",
+)
 
 client = genai.Client(api_key=GEMINI_API_KEY)
 FILE_LOCK = threading.Lock()
@@ -196,21 +212,88 @@ def save_scheduled_disk(store: dict[str, dict]) -> None:
             json.dump(serializable, f, ensure_ascii=False, indent=2)
 
 
+def _is_ai_model_news(title: str, summary: str) -> bool:
+    text = f"{title} {summary}".lower()
+    if any(bad in text for bad in BLOCK_KEYWORDS) and not any(
+        good in text for good in ("release", "released", "launch", "launched", "weights", "open-source", "benchmark")
+    ):
+        return False
+    return any(kw in text for kw in AI_KEYWORDS)
+
+
 def fetch_new_article() -> dict[str, str] | None:
     seen = load_seen()
     for url in load_feeds():
         try:
             feed = feedparser.parse(url)
-            for entry in feed.entries[:15]:
+            for entry in feed.entries[:20]:
                 link = entry.get("link", "").strip()
                 if not link or link in seen:
                     continue
                 title = entry.get("title", "").strip()
                 summary = entry.get("summary", "").strip()
+                if not _is_ai_model_news(title, summary):
+                    continue
                 return {"title": title, "summary": summary, "link": link}
         except Exception:
             continue
     return None
+
+
+def fetch_digest_articles(limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+    for url in load_feeds():
+        try:
+            feed = feedparser.parse(url)
+            for entry in feed.entries[:10]:
+                title = entry.get("title", "").strip()
+                summary = entry.get("summary", "").strip()
+                link = entry.get("link", "").strip()
+                if not title or title in seen_titles:
+                    continue
+                if not _is_ai_model_news(title, summary):
+                    continue
+                seen_titles.add(title)
+                items.append({"title": title, "summary": summary, "link": link})
+                if len(items) >= limit:
+                    return items
+        except Exception:
+            continue
+    return items
+
+
+def apply_watermark_bytes(image_bytes: bytes, text: str = WATERMARK_TEXT) -> BytesIO:
+    base = Image.open(BytesIO(image_bytes)).convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+
+    w, h = base.size
+    font_size = max(18, int(w * 0.032))
+    try:
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", font_size)
+    except Exception:
+        font = ImageFont.load_default()
+
+    bbox = draw.textbbox((0, 0), text, font=font)
+    tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    pad_x, pad_y = int(w * 0.025), int(h * 0.025)
+    x = w - tw - pad_x - 16
+    y = h - th - pad_y - 10
+
+    draw.rounded_rectangle(
+        [x - 12, y - 6, x + tw + 12, y + th + 8],
+        radius=12,
+        fill=(0, 0, 0, 125),
+    )
+    draw.text((x, y), text, font=font, fill=(255, 255, 255, 225))
+
+    combined = Image.alpha_composite(base, overlay).convert("RGB")
+    out = BytesIO()
+    out.name = "watermarked.jpg"
+    combined.save(out, format="JPEG", quality=92)
+    out.seek(0)
+    return out
 
 
 def _extract_json_block(text: str) -> str:
@@ -253,6 +336,7 @@ def _build_preview_keyboard(allow_no_photo: bool = False) -> InlineKeyboardMarku
     pub_label = "✅ Hoziroq joylash" if allow_no_photo else "✅ Hoziroq joylash"
     return InlineKeyboardMarkup([
         [InlineKeyboardButton(pub_label, callback_data="publish_post")],
+        [InlineKeyboardButton("✏️ Matnni tahrirlash", callback_data="edit_post")],
         [
             InlineKeyboardButton("⏰ 1 soatdan keyin", callback_data="sched_1h"),
             InlineKeyboardButton("⏰ 3 soatdan keyin", callback_data="sched_3h"),
@@ -466,10 +550,30 @@ QISQACHA MATN: {article['summary']}
     raise last_err or RuntimeError("Noma'lum xatolik")
 
 
+def generate_digest_post(articles: list[dict[str, str]]) -> str:
+    bullet_text = "\n".join(
+        [f"{i}. {a['title']} — {a['summary'][:220]}" for i, a in enumerate(articles, start=1)]
+    )
+    prompt = f"""
+Siz "@neyrodunyo_news" Telegram kanali muharririsiz. Quyidagi {len(articles)} ta AI yangilikdan o'zbek tilida (HTML: <b>, <i>) qisqa, chiroyli "Kunlik AI Dayjest" posti yozing.
+
+Talablar:
+- Boshida: 🔥 <b>Kunlik AI Dayjest</b>
+- Har bir yangilikni 1️⃣, 2️⃣, 3️⃣ bilan 1-2 gapda aniq tushuntiring.
+- Oxirida bitta qisqa savol va 3-4 ta heshteg (#AI #Dayjest #NeyroDunyo).
+- Faqat tayyor post matnini qaytaring.
+
+Yangiliklar:
+{bullet_text}
+"""
+    response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+    return (response.text or "").strip()
+
+
 async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE, custom_article: dict[str, str] | None = None) -> None:
     article = custom_article or await asyncio.to_thread(fetch_new_article)
     if not article:
-        await bot.send_message(chat_id=chat_id, text="Hozircha yangi o'qilmagan xabar topilmadi.")
+        await bot.send_message(chat_id=chat_id, text="Hozircha yangi o'qilmagan AI xabar topilmadi.")
         return
 
     try:
@@ -493,11 +597,13 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
         "photo_id": None,
         "awaiting_photo": True,
         "awaiting_time": False,
+        "awaiting_edit": False,
         "allow_no_photo": False,
     }
 
     keyboard = InlineKeyboardMarkup([
-        [InlineKeyboardButton("Boshqa yangilik ber", callback_data="next_post")]
+        [InlineKeyboardButton("✏️ Matnni tahrirlash", callback_data="edit_post")],
+        [InlineKeyboardButton("Boshqa yangilik ber", callback_data="next_post")],
     ])
 
     await bot.send_message(
@@ -512,7 +618,7 @@ async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_T
         text=(
             f"<b>Google Flow rasm prompti</b>:\n\n"
             f"<code>{flow_prompt}</code>\n\n"
-            f"👉 Endi ushbu promptni olib, Flow'da rasm qilib oling va menga tashang."
+            f"👉 Ushbu promptni olib, Flow'da rasm qilib oling va menga tashlang — burchagiga avtomatik <b>{WATERMARK_TEXT}</b> qo‘shaman."
         ),
         parse_mode="HTML",
         reply_markup=keyboard,
@@ -533,42 +639,73 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             await update.effective_message.reply_text("⚠️ Rasm bilan birga post matnini (caption) ham yozing.")
             return
         context.user_data.pop("awaiting_direct_post", None)
+        try:
+            tg_file = await context.bot.get_file(photo.file_id)
+            raw_bytes = await tg_file.download_as_bytearray()
+            wm_io = await asyncio.to_thread(apply_watermark_bytes, bytes(raw_bytes))
+            sent = await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=wm_io,
+                caption=_fit_caption(caption),
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True),
+            )
+            final_photo_id = sent.photo[-1].file_id
+        except Exception:
+            final_photo_id = photo.file_id
+            await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=final_photo_id,
+                caption=_fit_caption(caption),
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True),
+            )
         context.user_data["pending_draft"] = {
             "post": _fit_caption(caption),
-            "photo_id": photo.file_id,
+            "photo_id": final_photo_id,
             "awaiting_photo": False,
             "awaiting_time": False,
+            "awaiting_edit": False,
             "allow_no_photo": True,
         }
-        await context.bot.send_photo(
-            chat_id=ADMIN_ID,
-            photo=photo.file_id,
-            caption=_fit_caption(caption),
-            parse_mode="HTML",
-            reply_markup=_build_preview_keyboard(allow_no_photo=True),
-        )
         return
 
     # 2. /new yoki /custom dan keyin Flow rasmi yuborilayotgan holat
     if not draft or not draft.get("awaiting_photo"):
         return
 
-    draft["photo_id"] = photo.file_id
+    try:
+        tg_file = await context.bot.get_file(photo.file_id)
+        raw_bytes = await tg_file.download_as_bytearray()
+        wm_io = await asyncio.to_thread(apply_watermark_bytes, bytes(raw_bytes))
+        sent = await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=wm_io,
+            caption=draft["post"],
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
+        final_photo_id = sent.photo[-1].file_id
+    except Exception:
+        final_photo_id = photo.file_id
+        await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=final_photo_id,
+            caption=draft["post"],
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
+
+    draft["photo_id"] = final_photo_id
     draft["awaiting_photo"] = False
     draft["awaiting_time"] = False
+    draft["awaiting_edit"] = False
+    draft["allow_no_photo"] = True
 
     await update.effective_message.reply_text(
-        f"👀 <b>Ko‘rib chiqish:</b> hoziroq joylang yoki vaqt belgilang.\n"
+        f"👀 <b>Ko‘rib chiqish:</b> hoziroq joylang, tahrirlang yoki vaqt belgilang.\n"
         f"Kanal: <code>{CHANNEL_ID}</code>",
         parse_mode="HTML",
-    )
-
-    await context.bot.send_photo(
-        chat_id=ADMIN_ID,
-        photo=draft["photo_id"],
-        caption=draft["post"],
-        parse_mode="HTML",
-        reply_markup=_build_preview_keyboard(allow_no_photo=True),
     )
 
 
@@ -588,6 +725,7 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             "photo_id": None,
             "awaiting_photo": False,
             "awaiting_time": False,
+            "awaiting_edit": False,
             "allow_no_photo": True,
         }
         await update.effective_message.reply_text(
@@ -609,9 +747,32 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         return
 
-    # 3. Aniq vaqt (HH:MM)
     draft = context.user_data.get("pending_draft")
-    if not draft or not draft.get("awaiting_time"):
+    if not draft:
+        return
+
+    # 3. Matnni tahrirlash
+    if draft.get("awaiting_edit"):
+        draft["post"] = text
+        draft["awaiting_edit"] = False
+        if draft.get("photo_id"):
+            await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=draft["photo_id"],
+                caption=_fit_caption(text),
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True),
+            )
+        else:
+            await update.effective_message.reply_text(
+                f"✅ Matn yangilandi!\n\n{text}",
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True) if draft.get("allow_no_photo") else None,
+            )
+        return
+
+    # 4. Aniq vaqt (HH:MM)
+    if not draft.get("awaiting_time"):
         return
     if not draft.get("photo_id") and not draft.get("allow_no_photo"):
         return
@@ -640,9 +801,10 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     await update.effective_message.reply_text(
         "🤖 <b>Neyro Dunyo Bot — Buyruqlar:</b>\n\n"
-        "/new — RSS dan yangi AI xabar va Flow prompt olish\n"
+        "/new — Filtrlangan AI xabar va Flow prompt olish\n"
+        "/digest — Oxirgi 3 ta AI yangilikdan Kunlik Dayjest yasash\n"
         "/queue — Rejalashtirilgan postlar navbati\n"
-        "/post — Tayyor matn/rasmni Gemini’siz joylash yoki navbatga qo‘shish\n"
+        "/post — Tayyor matn/rasmni Gemini’siz joylash (avto-watermark bilan)\n"
         "/custom — O‘z mavzu/havolangizdan post va Flow prompt yasash\n"
         "/feeds — RSS manbalarini ko‘rish, qo‘shish (<code>/feeds add URL</code>) va o‘chirish (<code>/feeds del #</code>)\n"
         "/stats — Statistika va holat\n"
@@ -654,6 +816,32 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+async def cmd_digest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    await update.effective_message.reply_text("🔥 Kunlik AI dayjest tayyorlanmoqda...")
+    articles = await asyncio.to_thread(fetch_digest_articles, 3)
+    if not articles:
+        await update.effective_message.reply_text("📭 Dayjest uchun yetarli AI yangilik topilmadi.")
+        return
+    try:
+        post_text = await asyncio.to_thread(generate_digest_post, articles)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Dayjest tayyorlashda xato: {e}")
+        return
+    context.user_data["pending_draft"] = {
+        "post": post_text,
+        "photo_id": None,
+        "awaiting_photo": False,
+        "awaiting_time": False,
+        "awaiting_edit": False,
+        "allow_no_photo": True,
+    }
+    await update.effective_message.reply_text(
+        post_text, parse_mode="HTML", reply_markup=_build_preview_keyboard(allow_no_photo=True)
+    )
+
+
 async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_admin(update):
         return
@@ -662,6 +850,7 @@ async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     draft = context.user_data.get("pending_draft")
     if draft:
         draft["awaiting_time"] = False
+        draft["awaiting_edit"] = False
     await update.effective_message.reply_text("❌ Joriy amal bekor qilindi.")
 
 
@@ -671,7 +860,7 @@ async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     context.user_data.pop("awaiting_custom_topic", None)
     context.user_data["awaiting_direct_post"] = True
     await update.effective_message.reply_text(
-        "📤 Tayyor postni yuboring (matn yoki rasm+izoh). Gemini ishlatilmaydi.\n"
+        "📤 Tayyor postni yuboring (matn yoki rasm+izoh). Gemini ishlatilmaydi, rasmga watermark qo‘yiladi.\n"
         "Bekor qilish: <code>/cancel</code>",
         parse_mode="HTML",
     )
@@ -815,6 +1004,19 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await context.bot.send_message(chat_id=ADMIN_ID, text="Boshqa yangilik tayyorlanmoqda...")
         await send_draft_to_admin(context.bot, ADMIN_ID, context)
 
+    elif data == "edit_post":
+        draft = context.user_data.get("pending_draft")
+        if not draft:
+            await context.bot.send_message(chat_id=ADMIN_ID, text="Tahrirlash uchun faol qoralama topilmadi.")
+            return
+        draft["awaiting_edit"] = True
+        draft["awaiting_time"] = False
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text="✏️ Yangi post matnini yuboring (eski matn o‘rniga qo‘yaman). Bekor qilish: <code>/cancel</code>",
+            parse_mode="HTML",
+        )
+
     elif data == "publish_post":
         draft = context.user_data.get("pending_draft")
         if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
@@ -877,6 +1079,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             return
 
         draft["awaiting_time"] = True
+        draft["awaiting_edit"] = False
         await context.bot.send_message(
             chat_id=ADMIN_ID,
             text=(
@@ -915,6 +1118,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("digest", cmd_digest))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("post", cmd_post))
     app.add_handler(CommandHandler("custom", cmd_custom))
