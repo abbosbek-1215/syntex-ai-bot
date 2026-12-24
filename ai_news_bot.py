@@ -509,4 +509,756 @@ async def publish_payload_to_channel(bot, photo_id: str | None, post_text: str) 
         return False, str(e)
 
 
-async def scheduled_post_job(context: ContextTypes.
+async def scheduled_post_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not ADMIN_ID or ADMIN_ID <= 0:
+        return
+    job_id = context.job.data if context.job else None
+    if not job_id:
+        return
+
+    store = _get_scheduled_store(context)
+    item = store.pop(job_id, None)
+    if not item:
+        return
+
+    save_scheduled_disk(store)
+
+    ok, err = await publish_payload_to_channel(context.bot, item.get("photo_id") or None, item["post"])
+    if ok:
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"✅ Rejalashtirilgan post <code>{CHANNEL_ID}</code> kanaliga joylandi!\n"
+                f"📌 <b>{item['title']}</b>"
+            ),
+            parse_mode="HTML",
+        )
+    else:
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"❌ Rejalashtirilgan postni joylashda xatolik: {err}\n"
+                f"📌 <b>{item['title']}</b>"
+            ),
+            parse_mode="HTML",
+        )
+
+
+def schedule_draft_at(
+    context: ContextTypes.DEFAULT_TYPE,
+    draft: dict,
+    run_at_tashkent: datetime,
+) -> str:
+    job_id = uuid.uuid4().hex[:10]
+    title = _extract_title_preview(draft["post"])
+    store = _get_scheduled_store(context)
+
+    store[job_id] = {
+        "id": job_id,
+        "title": title,
+        "post": draft["post"],
+        "photo_id": draft.get("photo_id") or "",
+        "run_at": run_at_tashkent,
+    }
+    save_scheduled_disk(store)
+
+    context.application.job_queue.run_once(
+        scheduled_post_job,
+        when=run_at_tashkent,
+        data=job_id,
+        name=f"sched_{job_id}",
+    )
+    return job_id
+
+
+async def restore_scheduled_jobs(app: Application) -> None:
+    store = load_scheduled_disk()
+    app.bot_data["scheduled_posts"] = store
+    if not store or not app.job_queue:
+        return
+
+    now = datetime.now(TASHKENT_TZ)
+    changed = False
+
+    for job_id, item in list(store.items()):
+        run_at = item.get("run_at")
+        if not isinstance(run_at, datetime):
+            store.pop(job_id, None)
+            changed = True
+            continue
+
+        if run_at <= now:
+            store.pop(job_id, None)
+            changed = True
+            ok, err = await publish_payload_to_channel(app.bot, item.get("photo_id") or None, item["post"])
+            if ADMIN_ID > 0:
+                if ok:
+                    await app.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=(
+                            f"♻️ Qayta yuklanish vaqtida o‘tgan navbatdagi post kanalga joylandi:\n"
+                            f"📌 <b>{item['title']}</b>"
+                        ),
+                        parse_mode="HTML",
+                    )
+                else:
+                    await app.bot.send_message(
+                        chat_id=ADMIN_ID,
+                        text=f"❌ Tiklangan postni yuborishda xatolik: {err}",
+                        parse_mode="HTML",
+                    )
+        else:
+            app.job_queue.run_once(
+                scheduled_post_job,
+                when=run_at,
+                data=job_id,
+                name=f"sched_{job_id}",
+            )
+
+    if changed:
+        save_scheduled_disk(store)
+
+
+def generate_post_and_flow_prompt(article: dict[str, str]) -> dict[str, str]:
+    prompt = f"""
+Sen texnologiya va sun'iy intellekt (AI) bo'yicha kuchli Telegram kanal muharriri hamda AI visual prompt-muhandisisan.
+Quyidagi ma'lumot asosida ikkita narsa tayyorla:
+1) O'zbek tilida chiroyli, ixcham, jonli va o'qishga qulay Telegram post.
+2) Google Flow (Imagen) uchun professional, kinematografik rasm prompti.
+
+POST QOIDALARI:
+- "Suvli" tarjima gaplardan qoch; o'quvchi zerikmay o'qiydigan, ravon va zamonaviy o'zbek tilida yoz.
+- Maxsus nomlarni to'g'ri yoz: "Anthropic", "Stanford", "OpenAI", "ChatGPT", "Claude", "Gemini", "Apple".
+- Har bir xatboshi qisqa va aniq bo'lsin (1-2 gapdan oshmasin), o'qish oson bo'lishi uchun bo'sh qatorlar bilan ajrat.
+- Umumiy uzunlik ixcham bo'lsin (taxminan 650-850 belgi atrofida, 950 belgidan oshmasin).
+- Tuzilmasi:
+  1-qator: ⚡ <b>Qisqa, kuchli va qiziqarli sarlavha</b>
+  Keyin 2 ta qisqa xatboshi (yangilikning eng muhim faktlari).
+  💡 <i>Xulosa:</i> 1-2 qatorda bu yangilikning amaliy ta'siri.
+  Oxirgi qator: o'quvchini fikr bildirishga undaydigan bitta qisqa savol.
+  Eng pastki qator: mavzuga mos 3-5 ta heshteg (masalan: #AI #SuniyIntellekt #Texnologiyalar #Apple). Heshteglarda probel bo'lmasin.
+- Faqat Telegram HTML teglaridan (<b>, <i>) foydalan.
+
+RASM PROMPT QOIDALARI (Google Flow / Imagen uchun):
+- Ingliz tilida yoz.
+- Mavzuga aniq bog'liq vizual sahna tasvirla.
+- Yorug'lik, kamera burchagi, uslub va sifatni aniq ko'rsat.
+- Rasmda hech qanday yozuv yoki matn bo'lmasin ("no text, no watermark, no letters").
+
+Javobni FAQAT quyidagi JSON formatida qaytar:
+{{
+  "post": "tayyor post matni (oxirida heshteglar bilan)",
+  "image_prompt": "professional english prompt for Google Flow"
+}}
+
+YANGILIK SARLAVHASI: {article['title']}
+QISQACHA MATN: {article['summary']}
+"""
+    last_err: Exception | None = None
+    for attempt in range(3):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.5-flash-lite",
+                contents=prompt,
+            )
+            raw = _extract_json_block(response.text or "")
+            data = json.loads(raw)
+            post_text = _fit_caption(str(data.get("post", "")).strip())
+            image_prompt = str(data.get("image_prompt", "")).strip()
+            if not post_text or not image_prompt:
+                raise ValueError("Model javobida 'post' yoki 'image_prompt' bo'sh qaytdi.")
+            return {"post": post_text, "image_prompt": image_prompt}
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if ("503" in err_str or "UNAVAILABLE" in err_str) and attempt < 2:
+                time.sleep(3 * (attempt + 1))
+                continue
+            raise
+    raise last_err or RuntimeError("Noma'lum xatolik")
+
+
+def generate_digest_post(articles: list[dict[str, str]]) -> str:
+    bullet_text = "\n".join(
+        [f"{i}. {a['title']} — {a['summary'][:220]}" for i, a in enumerate(articles, start=1)]
+    )
+    prompt = f"""
+Siz "@neyrodunyo_news" Telegram kanali muharririsiz. Quyidagi {len(articles)} ta AI yangilikdan o'zbek tilida (HTML: <b>, <i>) qisqa, chiroyli "Kunlik AI Dayjest" posti yozing.
+
+Talablar:
+- Boshida: 🔥 <b>Kunlik AI Dayjest</b>
+- Har bir yangilikni 1️⃣, 2️⃣, 3️⃣ bilan 1-2 gapda aniq tushuntiring.
+- Oxirida bitta qisqa savol va 3-4 ta heshteg (#AI #Dayjest #NeyroDunyo).
+- Faqat tayyor post matnini qaytaring.
+
+Yangiliklar:
+{bullet_text}
+"""
+    response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
+    return (response.text or "").strip()
+
+
+async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE, custom_article: dict[str, str] | None = None) -> None:
+    article = custom_article or await asyncio.to_thread(fetch_new_article)
+    if not article:
+        await bot.send_message(chat_id=chat_id, text="Hozircha yangi o'qilmagan AI xabar topilmadi.")
+        return
+
+    try:
+        data = await asyncio.to_thread(generate_post_and_flow_prompt, article)
+    except Exception as e:
+        await bot.send_message(
+            chat_id=chat_id,
+            text=f"⚠️ Gemini vaqtincha band yoki xatolik berdi, xabar saqlab qolindi. Qayta <code>/new</code> bosing.\n\nTafsilot: {e}",
+            parse_mode="HTML",
+        )
+        return
+
+    if not custom_article:
+        await asyncio.to_thread(mark_link_seen, article["link"])
+
+    post_text = data["post"]
+    flow_prompt = data["image_prompt"]
+
+    context.user_data["pending_draft"] = {
+        "post": post_text,
+        "photo_id": None,
+        "awaiting_photo": True,
+        "awaiting_time": False,
+        "awaiting_edit": False,
+        "allow_no_photo": False,
+    }
+
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✏️ Matnni tahrirlash", callback_data="edit_post")],
+        [InlineKeyboardButton("Boshqa yangilik ber", callback_data="next_post")],
+    ])
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=post_text,
+        parse_mode="HTML",
+        disable_web_page_preview=True,
+    )
+
+    await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            f"<b>Google Flow rasm prompti</b>:\n\n"
+            f"<code>{flow_prompt}</code>\n\n"
+            f"👉 Ushbu promptni olib, Flow'da rasm qilib oling va menga tashlang — burchagiga avtomatik <b>{WATERMARK_TEXT}</b> qo‘shaman."
+        ),
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+
+    photo = update.effective_message.photo[-1]
+    draft = context.user_data.get("pending_draft")
+
+    if context.user_data.get("awaiting_direct_post"):
+        caption = (update.effective_message.caption or "").strip()
+        if not caption:
+            await update.effective_message.reply_text("⚠️ Rasm bilan birga post matnini (caption) ham yozing.")
+            return
+        context.user_data.pop("awaiting_direct_post", None)
+        try:
+            tg_file = await context.bot.get_file(photo.file_id)
+            raw_bytes = await tg_file.download_as_bytearray()
+            wm_io = await asyncio.to_thread(apply_watermark_bytes, bytes(raw_bytes))
+            sent = await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=wm_io,
+                caption=_fit_caption(caption),
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True),
+            )
+            final_photo_id = sent.photo[-1].file_id
+        except Exception:
+            final_photo_id = photo.file_id
+            await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=final_photo_id,
+                caption=_fit_caption(caption),
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True),
+            )
+        context.user_data["pending_draft"] = {
+            "post": _fit_caption(caption),
+            "photo_id": final_photo_id,
+            "awaiting_photo": False,
+            "awaiting_time": False,
+            "awaiting_edit": False,
+            "allow_no_photo": True,
+        }
+        return
+
+    if not draft or not draft.get("awaiting_photo"):
+        return
+
+    try:
+        tg_file = await context.bot.get_file(photo.file_id)
+        raw_bytes = await tg_file.download_as_bytearray()
+        wm_io = await asyncio.to_thread(apply_watermark_bytes, bytes(raw_bytes))
+        sent = await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=wm_io,
+            caption=draft["post"],
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
+        final_photo_id = sent.photo[-1].file_id
+    except Exception:
+        final_photo_id = photo.file_id
+        await context.bot.send_photo(
+            chat_id=ADMIN_ID,
+            photo=final_photo_id,
+            caption=draft["post"],
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
+
+    draft["photo_id"] = final_photo_id
+    draft["awaiting_photo"] = False
+    draft["awaiting_time"] = False
+    draft["awaiting_edit"] = False
+    draft["allow_no_photo"] = True
+
+    await update.effective_message.reply_text(
+        f"👀 <b>Ko‘rib chiqish:</b> hoziroq joylang, tahrirlang yoki vaqt belgilang.\n"
+        f"Kanal: <code>{CHANNEL_ID}</code>",
+        parse_mode="HTML",
+    )
+
+
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    if not update.effective_message or not update.effective_message.text:
+        return
+
+    text = update.effective_message.text.strip()
+
+    if context.user_data.get("awaiting_direct_post"):
+        context.user_data.pop("awaiting_direct_post", None)
+        context.user_data["pending_draft"] = {
+            "post": text,
+            "photo_id": None,
+            "awaiting_photo": False,
+            "awaiting_time": False,
+            "awaiting_edit": False,
+            "allow_no_photo": True,
+        }
+        await update.effective_message.reply_text(
+            text,
+            parse_mode="HTML",
+            reply_markup=_build_preview_keyboard(allow_no_photo=True),
+        )
+        return
+
+    if context.user_data.get("awaiting_custom_topic"):
+        context.user_data.pop("awaiting_custom_topic", None)
+        await update.effective_message.reply_text("🤖 Maxsus mavzu bo‘yicha post va Flow prompt tayyorlanmoqda...")
+        await send_draft_to_admin(
+            context.bot,
+            ADMIN_ID,
+            context,
+            custom_article={"title": "Maxsus mavzu", "summary": text, "link": ""},
+        )
+        return
+
+    draft = context.user_data.get("pending_draft")
+    if not draft:
+        return
+
+    if draft.get("awaiting_edit"):
+        draft["post"] = text
+        draft["awaiting_edit"] = False
+        if draft.get("photo_id"):
+            await context.bot.send_photo(
+                chat_id=ADMIN_ID,
+                photo=draft["photo_id"],
+                caption=_fit_caption(text),
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True),
+            )
+        else:
+            await update.effective_message.reply_text(
+                f"✅ Matn yangilandi!\n\n{text}",
+                parse_mode="HTML",
+                reply_markup=_build_preview_keyboard(allow_no_photo=True) if draft.get("allow_no_photo") else None,
+            )
+        return
+
+    if not draft.get("awaiting_time"):
+        return
+    if not draft.get("photo_id") and not draft.get("allow_no_photo"):
+        return
+
+    target_dt = _parse_hhmm_to_tashkent(text)
+    if not target_dt:
+        await update.effective_message.reply_text(
+            "⚠️ Noto‘g‘ri format. Vaqtni <code>HH:MM</code> ko‘rinishida kiriting (masalan: <code>18:30</code> yoki <code>09:15</code>).",
+            parse_mode="HTML",
+        )
+        return
+
+    schedule_draft_at(context, draft, target_dt)
+    context.user_data.pop("pending_draft", None)
+
+    await update.effective_message.reply_text(
+        f"🗓 Post navbatga qo‘shildi!\n"
+        f"⏰ Chiqish vaqti (Toshkent): <b>{target_dt.strftime('%d.%m.%Y %H:%M')}</b>\n"
+        f"📋 Navbatni ko‘rish uchun: <code>/queue</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    await update.effective_message.reply_text(
+        "🤖 <b>Neyro Dunyo Bot — Buyruqlar:</b>\n\n"
+        "/new — Filtrlangan AI xabar va Flow prompt olish\n"
+        "/digest — Oxirgi 3 ta AI yangilikdan Kunlik Dayjest yasash\n"
+        "/queue — Rejalashtirilgan postlar navbati\n"
+        "/post — Tayyor matn/rasmni Gemini’siz joylash (avto-watermark bilan)\n"
+        "/custom — O‘z mavzu/havolangizdan post va Flow prompt yasash\n"
+        "/feeds — RSS manbalarini ko‘rish, qo‘shish (<code>/feeds add URL</code>) va o‘chirish (<code>/feeds del #</code>)\n"
+        "/stats — Statistika va holat\n"
+        "/pause — Avto-tekshiruvni to‘xtatish\n"
+        "/resume — Avto-tekshiruvni qayta yoqish\n"
+        "/cancel — Joriy kiritishni bekor qilish\n"
+        "/help — Yordam",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_digest(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    await update.effective_message.reply_text("🔥 Kunlik AI dayjest tayyorlanmoqda...")
+    articles = await asyncio.to_thread(fetch_digest_articles, 3)
+    if not articles:
+        await update.effective_message.reply_text("📭 Dayjest uchun yetarli AI yangilik topilmadi.")
+        return
+    try:
+        post_text = await asyncio.to_thread(generate_digest_post, articles)
+    except Exception as e:
+        await update.effective_message.reply_text(f"❌ Dayjest tayyorlashda xato: {e}")
+        return
+    context.user_data["pending_draft"] = {
+        "post": post_text,
+        "photo_id": None,
+        "awaiting_photo": False,
+        "awaiting_time": False,
+        "awaiting_edit": False,
+        "allow_no_photo": True,
+    }
+    await update.effective_message.reply_text(
+        post_text, parse_mode="HTML", reply_markup=_build_preview_keyboard(allow_no_photo=True)
+    )
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    context.user_data.pop("awaiting_direct_post", None)
+    context.user_data.pop("awaiting_custom_topic", None)
+    draft = context.user_data.get("pending_draft")
+    if draft:
+        draft["awaiting_time"] = False
+        draft["awaiting_edit"] = False
+    await update.effective_message.reply_text("❌ Joriy amal bekor qilindi.")
+
+
+async def cmd_post(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    context.user_data.pop("awaiting_custom_topic", None)
+    context.user_data["awaiting_direct_post"] = True
+    await update.effective_message.reply_text(
+        "📤 Tayyor postni yuboring (matn yoki rasm+izoh). Gemini ishlatilmaydi, rasmga watermark qo‘yiladi.\n"
+        "Bekor qilish: <code>/cancel</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_custom(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    context.user_data.pop("awaiting_direct_post", None)
+    context.user_data["awaiting_custom_topic"] = True
+    await update.effective_message.reply_text(
+        "✍️ Mavzu, qisqa matn yoki havola yuboring — Gemini post va Flow prompt tayyorlaydi.\n"
+        "Bekor qilish: <code>/cancel</code>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_feeds(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    args = context.args or []
+    feeds = load_feeds()
+
+    if len(args) >= 2 and args[0].lower() == "add":
+        url = args[1].strip()
+        if url in feeds:
+            await update.effective_message.reply_text("⚠️ Bu RSS manba allaqachon ro‘yxatda bor.")
+            return
+        feeds.append(url)
+        save_feeds(feeds)
+        await update.effective_message.reply_text(f"✅ Qo‘shildi: <code>{url}</code>", parse_mode="HTML")
+        return
+
+    if len(args) >= 2 and args[0].lower() == "del":
+        try:
+            idx = int(args[1]) - 1
+            removed = feeds.pop(idx)
+            save_feeds(feeds)
+            await update.effective_message.reply_text(f"🗑 O‘chirildi: <code>{removed}</code>", parse_mode="HTML")
+        except (ValueError, IndexError):
+            await update.effective_message.reply_text("⚠️ Masalan: <code>/feeds del 2</code>", parse_mode="HTML")
+        return
+
+    lines = ["📡 <b>RSS manbalari:</b>\n"]
+    for i, url in enumerate(feeds, start=1):
+        lines.append(f"{i}. <code>{url}</code>")
+    lines.append("\nQo‘shish: <code>/feeds add https://...</code>\nO‘chirish: <code>/feeds del 1</code>")
+    await update.effective_message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    stats = load_stats()
+    store = _get_scheduled_store(context)
+    seen_count = len(load_seen())
+    feeds_count = len(load_feeds())
+    status = "⏸ To‘xtatilgan" if stats.get("paused") else "▶️ Faol"
+    db_status = "🟢 Supabase" if SUPABASE_ENABLED else "🟡 Lokal JSON"
+
+    await update.effective_message.reply_text(
+        "📊 <b>Neyro Dunyo Bot statistikasi:</b>\n\n"
+        f"• Holat: <b>{status}</b>\n"
+        f"• Baza: <b>{db_status}</b>\n"
+        f"• Bugun chiqqan: <b>{stats.get('published_today', 0)}</b>\n"
+        f"• Jami chiqqan: <b>{stats.get('published_total', 0)}</b>\n"
+        f"• Navbatda: <b>{len(store)}</b>\n"
+        f"• Ko‘rilgan havolalar: <b>{seen_count}</b>\n"
+        f"• RSS manbalar: <b>{feeds_count}</b>",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_pause(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    stats = load_stats()
+    stats["paused"] = True
+    save_stats(stats)
+    await update.effective_message.reply_text("⏸ Avtomatik RSS tekshiruvi to‘xtatildi. Yoqish: <code>/resume</code>", parse_mode="HTML")
+
+
+async def cmd_resume(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    stats = load_stats()
+    stats["paused"] = False
+    save_stats(stats)
+    await update.effective_message.reply_text("▶️ Avtomatik RSS tekshiruvi qayta yoqildi.")
+
+
+async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    await update.effective_message.reply_text("Yangi xabar va prompt tayyorlanmoqda...")
+    await send_draft_to_admin(context.bot, ADMIN_ID, context)
+
+
+async def cmd_queue(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+
+    store = _get_scheduled_store(context)
+    items = sorted(store.values(), key=lambda x: x["run_at"])
+
+    if not items:
+        await update.effective_message.reply_text("📭 Hozir navbatda rejalashtirilgan postlar yo‘q.")
+        return
+
+    lines = ["📋 <b>Rejalashtirilgan postlar navbati:</b>\n"]
+    buttons = []
+    for idx, item in enumerate(items, start=1):
+        dt_str = item["run_at"].strftime("%d.%m %H:%M")
+        lines.append(f"{idx}. ⏰ <b>{dt_str}</b> — {item['title']}")
+        buttons.append([
+            InlineKeyboardButton(f"❌ #{idx} ({dt_str}) bekor qilish", callback_data=f"cancel_sched_{item['id']}")
+        ])
+
+    await update.effective_message.reply_text(
+        "\n".join(lines),
+        parse_mode="HTML",
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
+async def auto_check_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not ADMIN_ID or ADMIN_ID <= 0:
+        return
+    if load_stats().get("paused"):
+        return
+    await send_draft_to_admin(context.bot, ADMIN_ID, context)
+
+
+async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if not query or not _is_admin(update):
+        return
+
+    await query.answer()
+    data = query.data or ""
+
+    if data == "next_post":
+        await context.bot.send_message(chat_id=ADMIN_ID, text="Boshqa yangilik tayyorlanmoqda...")
+        await send_draft_to_admin(context.bot, ADMIN_ID, context)
+
+    elif data == "edit_post":
+        draft = context.user_data.get("pending_draft")
+        if not draft:
+            await context.bot.send_message(chat_id=ADMIN_ID, text="Tahrirlash uchun faol qoralama topilmadi.")
+            return
+        draft["awaiting_edit"] = True
+        draft["awaiting_time"] = False
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text="✏️ Yangi post matnini yuboring (eski matn o‘rniga qo‘yaman). Bekor qilish: <code>/cancel</code>",
+            parse_mode="HTML",
+        )
+
+    elif data == "publish_post":
+        draft = context.user_data.get("pending_draft")
+        if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text="Joylanadigan rasm yoki post topilmadi. Avval rasm yuboring.",
+            )
+            return
+
+        ok, err = await publish_payload_to_channel(context.bot, draft.get("photo_id") or None, draft["post"])
+        if ok:
+            context.user_data.pop("pending_draft", None)
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"✅ Post <code>{CHANNEL_ID}</code> kanaliga muvaffaqiyatli joylandi!",
+                parse_mode="HTML",
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=(
+                    f"❌ Kanalga joylashda xatolik: {err}\n\n"
+                    f"Bot <code>{CHANNEL_ID}</code> kanaliga Admin qilinganini "
+                    f"va <b>Post Messages</b> huquqi yoqilganini tekshiring."
+                ),
+                parse_mode="HTML",
+            )
+
+    elif data in ("sched_1h", "sched_3h"):
+        draft = context.user_data.get("pending_draft")
+        if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text="Avval tayyor post uchun rasm yuboring.",
+            )
+            return
+
+        hours = 1 if data == "sched_1h" else 3
+        target_dt = datetime.now(TASHKENT_TZ) + timedelta(hours=hours)
+        schedule_draft_at(context, draft, target_dt)
+        context.user_data.pop("pending_draft", None)
+
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                f"🗓 Post <b>{hours} soatdan keyin</b>ga rejalashtirildi!\n"
+                f"⏰ Chiqish vaqti (Toshkent): <b>{target_dt.strftime('%d.%m.%Y %H:%M')}</b>\n"
+                f"📋 Barcha navbat: <code>/queue</code>"
+            ),
+            parse_mode="HTML",
+        )
+
+    elif data == "sched_custom":
+        draft = context.user_data.get("pending_draft")
+        if not draft or (not draft.get("photo_id") and not draft.get("allow_no_photo")):
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text="Avval tayyor post uchun rasm yuboring.",
+            )
+            return
+
+        draft["awaiting_time"] = True
+        draft["awaiting_edit"] = False
+        await context.bot.send_message(
+            chat_id=ADMIN_ID,
+            text=(
+                "🕒 Post qaysi vaqtda chiqishini <code>HH:MM</code> formatida yozing.\n"
+                "Masalan: <code>19:00</code> yoki <code>22:15</code>"
+            ),
+            parse_mode="HTML",
+        )
+
+    elif data.startswith("cancel_sched_"):
+        job_id = data.replace("cancel_sched_", "", 1)
+        store = _get_scheduled_store(context)
+        removed = store.pop(job_id, None)
+        save_scheduled_disk(store)
+        for job in context.application.job_queue.get_jobs_by_name(f"sched_{job_id}"):
+            job.schedule_removal()
+
+        if removed:
+            await context.bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"🗑 Post bekor qilindi: <b>{removed['title']}</b> ({removed['run_at'].strftime('%H:%M')})",
+                parse_mode="HTML",
+            )
+        else:
+            await context.bot.send_message(chat_id=ADMIN_ID, text="Bu post allaqachon yuborilgan yoki o‘chirilgan.")
+
+
+def main() -> None:
+    if not BOT_TOKEN or ADMIN_ID <= 0 or not GEMINI_API_KEY:
+        raise ValueError("BOT_TOKEN, to'g'ri ADMIN_ID va GEMINI_API_KEY muhit ozgaruvchilarini kiriting!")
+
+    start_health_server()
+
+    app = Application.builder().token(BOT_TOKEN).post_init(restore_scheduled_jobs).build()
+    app.add_handler(CommandHandler("start", cmd_help))
+    app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
+    app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("digest", cmd_digest))
+    app.add_handler(CommandHandler("queue", cmd_queue))
+    app.add_handler(CommandHandler("post", cmd_post))
+    app.add_handler(CommandHandler("custom", cmd_custom))
+    app.add_handler(CommandHandler("feeds", cmd_feeds))
+    app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("pause", cmd_pause))
+    app.add_handler(CommandHandler("resume", cmd_resume))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+
+    app.job_queue.run_repeating(auto_check_job, interval=CHECK_INTERVAL_SECONDS, first=10)
+
+    print(f"Web Service va Telegram bot ishga tushdi... (Supabase: {'ON' if SUPABASE_ENABLED else 'OFF'})")
+    app.run_polling(stop_signals=None)
+
+
+if __name__ == "__main__":
+    main()
