@@ -125,7 +125,8 @@ def _sb_get_state(key: str):
         rows = _sb_request("GET", "bot_state", params=f"key=eq.{q}&select=value")
         if rows and isinstance(rows, list):
             return rows[0].get("value")
-    except Exception:
+    except Exception as e:
+        print(f"[Supabase GET {key}] {e}")
         return None
     return None
 
@@ -145,7 +146,8 @@ def _sb_set_state(key: str, value) -> bool:
             params="on_conflict=key",
         )
         return True
-    except Exception:
+    except Exception as e:
+        print(f"[Supabase SET {key}] {e}")
         return False
 
 
@@ -231,8 +233,8 @@ def load_seen() -> set[str]:
                         seen.add(link)
                 if seen:
                     return seen
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Supabase seen_links GET] {e}")
 
     data = _read_json_local(SEEN_FILE, [])
     if isinstance(data, list):
@@ -261,8 +263,8 @@ def mark_link_seen(link: str) -> None:
                 payload={"link": link, "created_at": datetime.now(TASHKENT_TZ).isoformat()},
                 params="on_conflict=link",
             )
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Supabase seen_links POST] {e}")
 
 
 def _parse_schedule_rows(raw_items: list[dict]) -> dict[str, dict]:
@@ -296,8 +298,8 @@ def load_scheduled_disk() -> dict[str, dict]:
             rows = _sb_request("GET", "scheduled_posts", params="select=*&order=run_at.asc")
             if isinstance(rows, list):
                 return _parse_schedule_rows(rows)
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Supabase scheduled_posts GET] {e}")
 
     raw = _read_json_local(SCHEDULE_FILE, {})
     if not isinstance(raw, dict):
@@ -306,7 +308,7 @@ def load_scheduled_disk() -> dict[str, dict]:
     return _parse_schedule_rows(rows_list)
 
 
-def save_scheduled_disk(store: dict[str, dict]) -> None:
+def save_scheduled_disk(store: dict[str, dict], removed_id: str | None = None) -> None:
     serializable = {}
     rows_payload = []
     for job_id, item in store.items():
@@ -326,18 +328,23 @@ def save_scheduled_disk(store: dict[str, dict]) -> None:
 
     if SUPABASE_ENABLED:
         try:
-            if rows_payload:
+            if removed_id:
+                q = urllib.parse.quote(str(removed_id), safe="")
+                _sb_request("DELETE", "scheduled_posts", params=f"id=eq.{q}")
+            elif rows_payload:
                 _sb_request("POST", "scheduled_posts", payload=rows_payload, params="on_conflict=id")
-            existing = _sb_request("GET", "scheduled_posts", params="select=id")
-            if isinstance(existing, list):
-                keep_ids = {r["id"] for r in rows_payload}
-                for r in existing:
-                    rid = r.get("id")
-                    if rid and rid not in keep_ids:
-                        q = urllib.parse.quote(str(rid), safe="")
-                        _sb_request("DELETE", "scheduled_posts", params=f"id=eq.{q}")
-        except Exception:
-            pass
+        except Exception as e:
+            print(f"[Supabase scheduled_posts sync] {e}")
+
+
+def _parse_feed_with_timeout(url: str, timeout: int = 10):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "NeyroDunyoBot/1.0 (+https://t.me/neyrodunyo_news)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read()
+    return feedparser.parse(raw)
 
 
 def _is_ai_model_news(title: str, summary: str) -> bool:
@@ -349,16 +356,24 @@ def _is_ai_model_news(title: str, summary: str) -> bool:
     return any(kw in text for kw in AI_KEYWORDS)
 
 
+def _normalize_title(title: str) -> str:
+    return re.sub(r"[^a-z0-9]+", " ", (title or "").lower()).strip()
+
+
 def fetch_new_article() -> dict[str, str] | None:
     seen = load_seen()
+    seen_titles = {_normalize_title(t) for t in seen if t}
     for url in load_feeds():
         try:
-            feed = feedparser.parse(url)
+            feed = _parse_feed_with_timeout(url)
             for entry in feed.entries[:20]:
                 link = entry.get("link", "").strip()
                 if not link or link in seen:
                     continue
                 title = entry.get("title", "").strip()
+                norm_title = _normalize_title(title)
+                if norm_title and norm_title in seen_titles:
+                    continue
                 summary = entry.get("summary", "").strip()
                 if not _is_ai_model_news(title, summary):
                     continue
@@ -373,16 +388,17 @@ def fetch_digest_articles(limit: int = 3) -> list[dict[str, str]]:
     seen_titles: set[str] = set()
     for url in load_feeds():
         try:
-            feed = feedparser.parse(url)
+            feed = _parse_feed_with_timeout(url)
             for entry in feed.entries[:10]:
                 title = entry.get("title", "").strip()
+                norm_title = _normalize_title(title)
                 summary = entry.get("summary", "").strip()
                 link = entry.get("link", "").strip()
-                if not title or title in seen_titles:
+                if not title or norm_title in seen_titles:
                     continue
                 if not _is_ai_model_news(title, summary):
                     continue
-                seen_titles.add(title)
+                seen_titles.add(norm_title)
                 items.append({"title": title, "summary": summary, "link": link})
                 if len(items) >= limit:
                     return items
@@ -521,7 +537,7 @@ async def scheduled_post_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if not item:
         return
 
-    save_scheduled_disk(store)
+    save_scheduled_disk(store, removed_id=job_id)
 
     ok, err = await publish_payload_to_channel(context.bot, item.get("photo_id") or None, item["post"])
     if ok:
@@ -584,11 +600,13 @@ async def restore_scheduled_jobs(app: Application) -> None:
         run_at = item.get("run_at")
         if not isinstance(run_at, datetime):
             store.pop(job_id, None)
+            save_scheduled_disk(store, removed_id=job_id)
             changed = True
             continue
 
         if run_at <= now:
             store.pop(job_id, None)
+            save_scheduled_disk(store, removed_id=job_id)
             changed = True
             ok, err = await publish_payload_to_channel(app.bot, item.get("photo_id") or None, item["post"])
             if ADMIN_ID > 0:
@@ -695,7 +713,7 @@ Yangiliklar:
 {bullet_text}
 """
     response = client.models.generate_content(model="gemini-3.5-flash-lite", contents=prompt)
-    return (response.text or "").strip()
+    return _fit_caption((response.text or "").strip())
 
 
 async def send_draft_to_admin(bot, chat_id: int, context: ContextTypes.DEFAULT_TYPE, custom_article: dict[str, str] | None = None) -> None:
@@ -924,6 +942,7 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(
         "🤖 <b>Neyro Dunyo Bot — Buyruqlar:</b>\n\n"
         "/new — Filtrlangan AI xabar va Flow prompt olish\n"
+        "/weekly — Hafta topilmasi uchun tayyor shablon chiqarish\n"
         "/digest — Oxirgi 3 ta AI yangilikdan Kunlik Dayjest yasash\n"
         "/queue — Rejalashtirilgan postlar navbati\n"
         "/post — Tayyor matn/rasmni Gemini’siz joylash (avto-watermark bilan)\n"
@@ -934,6 +953,24 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/resume — Avto-tekshiruvni qayta yoqish\n"
         "/cancel — Joriy kiritishni bekor qilish\n"
         "/help — Yordam",
+        parse_mode="HTML",
+    )
+
+
+async def cmd_weekly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_admin(update):
+        return
+    template = (
+        "🛠 <b>Hafta topilmasi #1: Nomi</b>\n\n"
+        "Nima qiladi — 1-2 gapda.\n\n"
+        "💡 <i>Foydasi:</i>\n• ...\n• ...\n\n"
+        "⚠️ <i>Cheklovi:</i> ...\n\n"
+        "👉 <b>Havola:</b> https://...\n\n"
+        "#HaftaTopilmasi #AI #NeyroDunyo"
+    )
+    await update.effective_message.reply_text(
+        f"📋 <b>Shablon:</b>\n\n<code>{template}</code>\n\n"
+        "To‘ldirib, <code>/post</code> orqali rasm bilan yuboring.",
         parse_mode="HTML",
     )
 
@@ -1217,7 +1254,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         job_id = data.replace("cancel_sched_", "", 1)
         store = _get_scheduled_store(context)
         removed = store.pop(job_id, None)
-        save_scheduled_disk(store)
+        save_scheduled_disk(store, removed_id=job_id)
         for job in context.application.job_queue.get_jobs_by_name(f"sched_{job_id}"):
             job.schedule_removal()
 
@@ -1242,6 +1279,7 @@ def main() -> None:
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("cancel", cmd_cancel))
     app.add_handler(CommandHandler("new", cmd_new))
+    app.add_handler(CommandHandler("weekly", cmd_weekly))
     app.add_handler(CommandHandler("digest", cmd_digest))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("post", cmd_post))
